@@ -3,6 +3,7 @@ import { SyslogLogTypeEnum } from '@prisma/client';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { clearSessionCookieOptions, SESSION_COOKIE_NAME, sessionCookieOptions } from './session.constants';
+import { clearSessionCookieOptions, SESSION_COOKIE_NAME, sessionCookieOptions } from './session.constants';
 
 export type AccountRole = 'client' | 'agent' | 'admin' | 'superadmin';
 export type Session = {
@@ -13,66 +14,19 @@ export type Session = {
   userId?: string;
   sessionId?: string;
 };
-export type RequestMeta = { ip?: string; userAgent?: string };
-type StoredSession = {
-  email?: string;
-  role?: AccountRole;
-  userId?: string;
-  sessionVersion?: number;
-  issuedAt?: string;
-};
+type StoredSession = { email?: string; role?: AccountRole; userId?: string; sessionVersion?: number };
 
 const DEFAULT_SESSION_TIMEOUT_MINUTES = 30;
 const MAX_SESSION_TIMEOUT_MS = 30 * 24 * 60 * 60 * 1000;
-const DEFAULT_MAX_LOGINS = 4;
-const DEFAULT_LOGIN_TIMEOUT_MINUTES = 2;
 
-function parseConfigRaw(value: unknown): unknown {
-  if (value === null || value === undefined) return undefined;
+function configNumber(value: unknown, fallback: number) {
+  if (value === null || value === undefined) return fallback;
+  let parsed: unknown = value;
   if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return undefined;
-    try { return JSON.parse(trimmed); } catch { return trimmed; }
+    try { parsed = JSON.parse(value); } catch { parsed = value; }
   }
-  return value;
-}
-
-function configNumber(value: unknown, fallback: number, allowZero = false) {
-  const parsed = parseConfigRaw(value);
-  if (parsed === undefined || parsed === null || parsed === '') return fallback;
-  const num = Number(parsed);
-  if (!Number.isFinite(num)) return fallback;
-  if (allowZero && num === 0) return 0;
-  return num > 0 ? num : fallback;
-}
-
-function configBool(value: unknown, fallback = false) {
-  const parsed = parseConfigRaw(value);
-  if (parsed === undefined || parsed === null || parsed === '') return fallback;
-  if (typeof parsed === 'boolean') return parsed;
-  const normalized = String(parsed).trim().toLowerCase();
-  return ['1', 'on', 'true', 'yes', 'enabled'].includes(normalized);
-}
-
-function normalizeIp(value: unknown): string {
-  const raw = String(value || '').split(',')[0].trim();
-  if (!raw) return '';
-  const stripped = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
-  return stripped === '::1' ? '127.0.0.1' : stripped;
-}
-
-function isStaffRole(role?: string) {
-  return role === 'agent' || role === 'admin' || role === 'superadmin';
-}
-
-function parseStoredSession(raw: string | null | undefined): StoredSession | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as StoredSession) : null;
-  } catch {
-    return null;
-  }
+  const number = Number(parsed);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
 }
 
 @Injectable()
@@ -227,9 +181,8 @@ export class ApiSecurityService {
     const cached = this.ttlCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
     const row = await this.prisma.config.findUnique({ where: { namespace_key: { namespace: 'core', key } } }).catch(() => null);
-    const minutes = configNumber(row?.value, DEFAULT_SESSION_TIMEOUT_MINUTES, true);
-    // In osTicket, 0 disables the idle timeout; keep a finite upper bound in ost_session.
-    const value = minutes === 0 ? MAX_SESSION_TIMEOUT_MS : Math.min(minutes * 60_000, MAX_SESSION_TIMEOUT_MS);
+    const minutes = configNumber(row?.value, DEFAULT_SESSION_TIMEOUT_MINUTES);
+    const value = Math.min(minutes * 60_000, MAX_SESSION_TIMEOUT_MS);
     this.ttlCache.set(key, { value, expiresAt: Date.now() + 60_000 });
     return value;
   }
@@ -312,19 +265,22 @@ export class ApiSecurityService {
 
     const timeoutMs = await this.sessionTimeoutMs(data.role);
     const nextExpire = new Date(now.getTime() + timeoutMs);
-    // Sliding expiration: throttle DB writes while ensuring short timeouts still slide before expiry.
-    const slideIntervalMs = Math.min(60_000, Math.max(1_000, Math.floor(timeoutMs / 2)));
-    const shouldSlide = !row.session_updated || now.getTime() - row.session_updated.getTime() > slideIntervalMs;
+    // Sliding expiration: update at most once per minute to avoid a write on
+    // every request while keeping active sessions alive.
+    const shouldSlide = !row.session_updated || now.getTime() - row.session_updated.getTime() > 60_000;
     if (shouldSlide) {
+      await this.prisma.session.update({
       await this.prisma.session.update({
         where: { session_id: id },
         data: { session_expire: nextExpire, session_updated: now },
+      }).catch(() => undefined);
       }).catch(() => undefined);
     }
 
     return {
       email: data.email.toLowerCase(),
       sessionVersion: Number(data.sessionVersion || 0),
+      expiresAt: (shouldSlide ? nextExpire : currentExpire).getTime(),
       expiresAt: (shouldSlide ? nextExpire : currentExpire).getTime(),
       role: data.role,
       userId: data.userId,

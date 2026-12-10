@@ -23,9 +23,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let alive = true
-    let lastCheckedAt = 0
     const validate = async () => {
-      lastCheckedAt = Date.now()
       const revision = authRevision.current
       const saved = currentUser()
       try {
@@ -33,43 +31,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // signed-in browser after a reload even if localStorage was cleared.
         const result = await apiCurrentSession()
         if (revision !== authRevision.current) return
-        // The role lives next to the user in the API response. Passing only the
-        // user object would fall back to the client branch and briefly demote a
-        // signed-in agent/admin to a client record on every revalidation.
-        const next = establishApiSession({ ...result.user, role: result.role })
-        const token = accountSessionToken() || ''
-        if (isStaffRole(result.role)) {
-          try {
-            await hydrateStaffWorkspaceFromApi(token, result.role)
-          } catch (error) {
-            console.warn('[helpdesk workspace refresh]', error instanceof Error ? error.message : error)
-          }
-          try {
-            await hydrateAssignableStaffFromApi(token, { id: result.user.id, email: result.user.email, role: result.role })
-          } catch (error) {
-            console.warn('[helpdesk staff refresh]', error instanceof Error ? error.message : error)
-          }
-          try {
-            await hydrateTicketsFromApi(token)
-          } catch (error) {
-            console.warn('[helpdesk ticket refresh]', error instanceof Error ? error.message : error)
-          }
-          try {
-            await hydrateTasksFromApi(token)
-          } catch (error) {
-            console.warn('[helpdesk task refresh]', error instanceof Error ? error.message : error)
-          }
-        } else {
-          try {
-            await hydratePublicAppStateFromApi()
-          } catch (error) {
-            console.warn('[helpdesk public data refresh]', error instanceof Error ? error.message : error)
-          }
-          try {
-            await hydrateTicketsFromApi(token)
-          } catch (error) {
-            console.warn('[helpdesk ticket refresh]', error instanceof Error ? error.message : error)
-          }
+        const next = establishApiSession(result.user)
+        try {
+          const token = accountSessionToken() || ''
+          if (result.role === 'agent' || result.role === 'admin') await hydrateAssignableStaffFromApi(token)
+          await hydrateTicketsFromApi(token)
+          if (result.role === 'client') await hydratePublicAppStateFromApi()
+          else await hydrateAppStateFromApi(token, result.role)
+          if (result.role === 'agent' || result.role === 'admin') await hydrateTasksFromApi(token)
+        } catch (error) {
+          // A failed data refresh does not mean the signed-in account is invalid.
+          console.warn('[helpdesk session refresh]', error instanceof Error ? error.message : error)
         }
         if (alive && revision === authRevision.current) setUser(currentUser() || next)
       } catch (error) {
@@ -95,21 +67,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const current = currentUser()
       setUser(current ? { ...current } : null)
     })
-    const timer = window.setInterval(() => {
-      if (currentUser()) void validate()
-    }, 60_000)
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && currentUser() && Date.now() - lastCheckedAt > 15_000) {
-        void validate()
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    return () => {
-      alive = false
-      unsubscribe()
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-    }
+    const timer = window.setInterval(() => { void validate() }, 60_000)
+    return () => { alive = false; unsubscribe(); window.clearInterval(timer) }
   }, [])
 
   const updateUser = (patch: Partial<User>) => {
@@ -134,15 +93,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           console.info('[staff-login] browser session stored', { userId: next.id, role: next.role })
           setUser(next)
           void (async () => {
-            const token = accountSessionToken() || ''
             try {
-              await hydrateStaffWorkspaceFromApi(token, next.role)
-              console.info('[staff-login] workspace data loaded from PostgreSQL')
-            } catch (error) {
-              console.error('[staff-login] workspace data loading failed; keeping the session', error)
-            }
-            try {
-              await hydrateAssignableStaffFromApi(token, { id: next.id, email: next.email, role: next.role })
+              const token = accountSessionToken() || ''
+              await hydrateAssignableStaffFromApi(token)
               console.info('[staff-login] staff directory loaded')
             } catch (error) {
               console.error('[staff-login] staff directory loading failed; keeping the session', error)
