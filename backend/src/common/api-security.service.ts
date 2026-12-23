@@ -3,6 +3,7 @@ import { SyslogLogTypeEnum } from '@prisma/client';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { clearSessionCookieOptions, SESSION_COOKIE_NAME, sessionCookieOptions } from './session.constants';
+import { clearSessionCookieOptions, SESSION_COOKIE_NAME, sessionCookieOptions } from './session.constants';
 
 export type AccountRole = 'client' | 'agent' | 'admin' | 'superadmin';
 export type Session = {
@@ -317,14 +318,17 @@ export class ApiSecurityService {
     const shouldSlide = !row.session_updated || now.getTime() - row.session_updated.getTime() > slideIntervalMs;
     if (shouldSlide) {
       await this.prisma.session.update({
+      await this.prisma.session.update({
         where: { session_id: id },
         data: { session_expire: nextExpire, session_updated: now },
+      }).catch(() => undefined);
       }).catch(() => undefined);
     }
 
     return {
       email: data.email.toLowerCase(),
       sessionVersion: Number(data.sessionVersion || 0),
+      expiresAt: (shouldSlide ? nextExpire : currentExpire).getTime(),
       expiresAt: (shouldSlide ? nextExpire : currentExpire).getTime(),
       role: data.role,
       userId: data.userId,

@@ -8,12 +8,12 @@ export const SESSION_COOKIE_NAME = (process.env.SESSION_COOKIE_NAME || 'OSTSESSI
 
 const DEFAULT_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
-export function sessionCookieMaxAgeMs() {
+function cookieMaxAgeMs() {
   const configured = Number(process.env.SESSION_COOKIE_MAX_AGE_MS || '');
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_COOKIE_MAX_AGE_MS;
 }
 
-export function sessionCookieOptions(maxAgeMs = sessionCookieMaxAgeMs()) {
+export function sessionCookieOptions(maxAgeMs = cookieMaxAgeMs()) {
   const sameSite = String(process.env.SESSION_COOKIE_SAMESITE || 'lax').toLowerCase();
   return {
     httpOnly: true,
